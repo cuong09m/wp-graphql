@@ -29,6 +29,11 @@ class CloneField {
 						return 'NULL';
 					}
 
+					// ACF stores an empty string when the clone has no fields selected, so there is nothing to clone.
+					if ( empty( $sub_field_group['clone'] ) || ! is_array( $sub_field_group['clone'] ) ) {
+						return 'NULL';
+					}
+
 					$cloned_fields = array_filter(
 						array_map(
 							static function ( $cloned ) {
