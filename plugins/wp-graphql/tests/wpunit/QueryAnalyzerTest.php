@@ -550,4 +550,196 @@ class QueryAnalyzerTest extends \Tests\WPGraphQL\TestCase\WPGraphQLTestCase {
 		$this->assertContains( \GraphQLRelay\Relay::toGlobalId( 'post', $post_id_1 ), $node_ids );
 		$this->assertContains( \GraphQLRelay\Relay::toGlobalId( 'post', $post_id_2 ), $node_ids );
 	}
+
+	/**
+	 * Registers an `event` post type of the given kind, with two object types that are only
+	 * reachable through `graphql_resolve_type` (they are not eagerly loaded, so they are not
+	 * in the schema's possible types).
+	 *
+	 * @param 'interface'|'union' $kind The graphql_kind of the post type.
+	 *
+	 * @return int[] IDs of two published events.
+	 */
+	protected function register_event_post_type( string $kind ): array {
+		$args = [
+			'public'               => true,
+			'show_in_graphql'      => true,
+			'graphql_single_name'  => 'event',
+			'graphql_plural_name'  => 'events',
+			'graphql_kind'         => $kind,
+			'graphql_resolve_type' => static function ( $post ) {
+				return 'virtual' === get_post_meta( $post->ID, 'event_kind', true ) ? 'VirtualEvent' : 'InPersonEvent';
+			},
+		];
+
+		if ( 'union' === $kind ) {
+			$args['graphql_union_types'] = [ 'InPersonEvent', 'VirtualEvent' ];
+		}
+
+		register_post_type( 'event', $args );
+
+		$interfaces = 'interface' === $kind ? [ 'event' ] : [ 'ContentNode' ];
+
+		add_action(
+			'graphql_register_types',
+			static function () use ( $interfaces ) {
+				register_graphql_object_type(
+					'InPersonEvent',
+					[
+						'interfaces' => $interfaces,
+						'fields'     => [
+							'venue' => [ 'type' => 'String' ],
+						],
+					]
+				);
+				register_graphql_object_type(
+					'VirtualEvent',
+					[
+						'interfaces' => $interfaces,
+						'fields'     => [
+							'url' => [ 'type' => 'String' ],
+						],
+					]
+				);
+			}
+		);
+
+		$ids = [
+			self::factory()->post->create(
+				[
+					'post_type'   => 'event',
+					'post_status' => 'publish',
+					'post_title'  => 'E1',
+					'meta_input'  => [ 'event_kind' => 'in_person' ],
+				]
+			),
+			self::factory()->post->create(
+				[
+					'post_type'   => 'event',
+					'post_status' => 'publish',
+					'post_title'  => 'E2',
+					'meta_input'  => [ 'event_kind' => 'virtual' ],
+				]
+			),
+		];
+
+		WPGraphQL::clear_schema();
+
+		return $ids;
+	}
+
+	protected function unregister_event_post_type(): void {
+		unregister_post_type( 'event' );
+		WPGraphQL::clear_schema();
+	}
+
+	/**
+	 * Regression test for #4785: a connection to a post type registered as an interface gets
+	 * no `list:` key, because its object types are not in the schema's possible types.
+	 */
+	public function testInterfacePostTypeConnectionHasListKeyAndNodes() {
+		$ids = $this->register_event_post_type( 'interface' );
+
+		$request = graphql( [ 'query' => '{ events { nodes { __typename databaseId } } }' ], true );
+		$actual  = $request->execute();
+
+		$this->assertArrayNotHasKey( 'errors', $actual );
+		$this->assertCount( 2, $actual['data']['events']['nodes'] );
+
+		$this->assertContains( 'list:event', $request->get_query_analyzer()->get_list_types() );
+
+		$nodes = $request->get_query_analyzer()->get_runtime_nodes();
+		foreach ( $ids as $id ) {
+			$this->assertContains( \GraphQLRelay\Relay::toGlobalId( 'post', $id ), $nodes );
+		}
+
+		$this->unregister_event_post_type();
+	}
+
+	/**
+	 * Regression test for #4785: querying the interface post type through `contentNodes` still
+	 * tags the query with the post type's list key.
+	 */
+	public function testInterfacePostTypeViaContentNodesHasListKey() {
+		$this->register_event_post_type( 'interface' );
+
+		$request = graphql( [ 'query' => '{ contentNodes( where: { contentTypes: [ EVENT ] } ) { nodes { id } } }' ], true );
+		$actual  = $request->execute();
+
+		$this->assertArrayNotHasKey( 'errors', $actual );
+		$this->assertContains( 'list:event', $request->get_query_analyzer()->get_list_types() );
+
+		$this->unregister_event_post_type();
+	}
+
+	/**
+	 * Regression test for #4785: the same for a post type registered as a union.
+	 */
+	public function testUnionPostTypeConnectionHasListKeyAndNodes() {
+		$ids = $this->register_event_post_type( 'union' );
+
+		$request = graphql( [ 'query' => '{ events { nodes { __typename } } }' ], true );
+		$actual  = $request->execute();
+
+		$this->assertArrayNotHasKey( 'errors', $actual );
+		$this->assertCount( 2, $actual['data']['events']['nodes'] );
+
+		$this->assertContains( 'list:event', $request->get_query_analyzer()->get_list_types() );
+
+		$nodes = $request->get_query_analyzer()->get_runtime_nodes();
+		foreach ( $ids as $id ) {
+			$this->assertContains( \GraphQLRelay\Relay::toGlobalId( 'post', $id ), $nodes );
+		}
+
+		$this->unregister_event_post_type();
+	}
+
+	/**
+	 * When an object type of an interface post type is also in the schema (e.g. another field
+	 * references it), the keys that were already emitted stay, and the post type's key is added.
+	 */
+	public function testInterfacePostTypeKeepsPossibleTypeKeysAndAddsPostTypeKey() {
+		$this->register_event_post_type( 'interface' );
+
+		add_action(
+			'graphql_register_types',
+			static function () {
+				register_graphql_field(
+					'RootQuery',
+					'featuredEvent',
+					[
+						'type'    => 'InPersonEvent',
+						'resolve' => static function () {
+							return null;
+						},
+					]
+				);
+			}
+		);
+		WPGraphQL::clear_schema();
+
+		$request = graphql( [ 'query' => '{ events { nodes { __typename } } }' ], true );
+		$request->execute();
+
+		$list_types = $request->get_query_analyzer()->get_list_types();
+
+		$this->assertContains( 'list:inpersonevent', $list_types );
+		$this->assertContains( 'list:event', $list_types );
+
+		$this->unregister_event_post_type();
+	}
+
+	/**
+	 * Regression guard for #4785: a connection to a regular post type keeps exactly its own key.
+	 */
+	public function testObjectPostTypeListKeysAreUnchangedWithInterfacePostType() {
+		$this->register_event_post_type( 'interface' );
+
+		$request = graphql( [ 'query' => '{ posts { nodes { id } } }' ], true );
+		$request->execute();
+
+		$this->assertEqualSets( [ 'list:post' ], $request->get_query_analyzer()->get_list_types() );
+
+		$this->unregister_event_post_type();
+	}
 }

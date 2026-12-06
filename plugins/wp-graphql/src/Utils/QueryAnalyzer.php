@@ -13,6 +13,7 @@ use GraphQL\Type\Definition\ListOfType;
 use GraphQL\Type\Definition\NonNull;
 use GraphQL\Type\Definition\ObjectType;
 use GraphQL\Type\Definition\Type;
+use GraphQL\Type\Definition\UnionType;
 use GraphQL\Type\Schema;
 use GraphQL\Utils\TypeInfo;
 use WPGraphQL;
@@ -472,6 +473,56 @@ class QueryAnalyzer {
 	}
 
 	/**
+	 * Get the `list:` keys of the post types registered with `graphql_kind` of `interface` or
+	 * `union` that a field returning the given type can contain.
+	 *
+	 * A post type matches when its type is the given type, or when the given type is an interface
+	 * that the post type's interface (or one of its union's possible types) implements, as with
+	 * `ContentNode`.
+	 *
+	 * @param \GraphQL\Type\Schema                                                      $schema     The WPGraphQL Schema
+	 * @param \GraphQL\Type\Definition\InterfaceType|\GraphQL\Type\Definition\UnionType $field_type The type returned by the field
+	 *
+	 * @return string[]
+	 */
+	private static function get_interface_post_type_list_keys( Schema $schema, $field_type ): array {
+		$keys = [];
+
+		foreach ( WPGraphQL::get_allowed_post_types( 'objects' ) as $post_type_object ) {
+			if ( empty( $post_type_object->graphql_single_name ) || ! in_array( $post_type_object->graphql_kind ?? null, [ 'interface', 'union' ], true ) ) {
+				continue;
+			}
+
+			$post_type_type = $schema->getType( ucfirst( $post_type_object->graphql_single_name ) );
+
+			if ( ! $post_type_type instanceof InterfaceType && ! $post_type_type instanceof UnionType ) {
+				continue;
+			}
+
+			$matches = $post_type_type->name === $field_type->name;
+
+			if ( ! $matches && $field_type instanceof InterfaceType ) {
+				if ( $post_type_type instanceof InterfaceType ) {
+					$matches = $post_type_type->implementsInterface( $field_type );
+				} else {
+					foreach ( $schema->getPossibleTypes( $post_type_type ) as $possible_type ) {
+						if ( $possible_type->implementsInterface( $field_type ) ) {
+							$matches = true;
+							break;
+						}
+					}
+				}
+			}
+
+			if ( $matches ) {
+				$keys[] = 'list:' . strtolower( $post_type_object->graphql_single_name );
+			}
+		}
+
+		return $keys;
+	}
+
+	/**
 	 * Given the Schema and a query string, return a list of GraphQL Types that are being asked for
 	 * by the query.
 	 *
@@ -548,19 +599,26 @@ class QueryAnalyzer {
 
 						$field_type = $schema->getType( $field_type );
 
-						if ( ! $field_type instanceof ObjectType && ! $field_type instanceof InterfaceType ) {
+						if ( ! $field_type instanceof ObjectType && ! $field_type instanceof InterfaceType && ! $field_type instanceof UnionType ) {
 							return;
 						}
 
-						// If the type being queried is an interface (i.e. ContentNode) the publishing a new
+						// If the type being queried is an interface (i.e. ContentNode) or a union, publishing a new
 						// item of any of the possible types (post, page, etc) should invalidate
 						// this query, so we need to tag this query with `list:$possible_type` for each possible type
-						if ( $field_type instanceof InterfaceType ) {
+						if ( $field_type instanceof InterfaceType || $field_type instanceof UnionType ) {
 							$possible_types = $schema->getPossibleTypes( $field_type );
 							if ( ! empty( $possible_types ) ) {
 								foreach ( $possible_types as $possible_type ) {
 									$type_map[] = 'list:' . strtolower( $possible_type );
 								}
+							}
+
+							// Post types registered as an interface or union are not always in the possible
+							// types (their object types can be reachable only through resolveType), so tag
+							// the query with the post type's own list key as well.
+							foreach ( self::get_interface_post_type_list_keys( $schema, $field_type ) as $list_key ) {
+								$type_map[] = $list_key;
 							}
 						} else {
 							$type_map[] = 'list:' . strtolower( $field_type );
@@ -741,7 +799,12 @@ class QueryAnalyzer {
 
 						$named_type = Type::getNamedType( $type );
 
-						if ( $named_type instanceof InterfaceType ) {
+						if ( $named_type instanceof InterfaceType || $named_type instanceof UnionType ) {
+							// An interface or union registered for a post type carries its own model.
+							if ( isset( $named_type->config['model'] ) ) {
+								$type_map[] = $named_type->config['model'];
+							}
+
 							$possible_types = $schema->getPossibleTypes( $named_type );
 							foreach ( $possible_types as $possible_type ) {
 								if ( ! isset( $possible_type->config['model'] ) ) {
