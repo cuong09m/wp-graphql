@@ -12,6 +12,58 @@ class WPGraphQLAcfTest extends \Tests\WPGraphQL\Acf\WPUnit\WPGraphQLAcfTestCase 
 		$this->assertTrue( $plugin->can_load_plugin() );
 	}
 
+	/**
+	 * Finds the priorities at which a WPGraphQLAcf instance's init() is hooked to an action.
+	 *
+	 * @return int[]
+	 */
+	private function get_init_priorities_for_hook( string $hook_name ): array {
+		global $wp_filter;
+
+		$priorities = [];
+		if ( ! isset( $wp_filter[ $hook_name ] ) ) {
+			return $priorities;
+		}
+
+		foreach ( $wp_filter[ $hook_name ]->callbacks as $priority => $callbacks ) {
+			foreach ( $callbacks as $callback ) {
+				$function = $callback['function'];
+				if ( is_array( $function ) && $function[0] instanceof \WPGraphQLAcf && 'init' === $function[1] ) {
+					$priorities[] = (int) $priority;
+				}
+			}
+		}
+
+		return $priorities;
+	}
+
+	/**
+	 * Regression test for #4518: ACF loaded from a theme (functions.php) is not loaded yet at
+	 * plugins_loaded, so can_load_plugin() failed and the plugin switched itself off. init() must
+	 * run on after_setup_theme, after the theme is loaded, and before WPGraphQL fires graphql_init
+	 * (after_setup_theme priority 10) so the "cannot load" debug messages can still hook into it.
+	 */
+	public function test_init_is_hooked_to_after_setup_theme_before_graphql_init(): void {
+		$priorities = $this->get_init_priorities_for_hook( 'after_setup_theme' );
+
+		$this->assertNotEmpty( $priorities, 'WPGraphQLAcf::init() must be hooked to after_setup_theme so ACF loaded from a theme is detected.' );
+		$this->assertLessThan( 10, min( $priorities ), 'WPGraphQLAcf::init() must run before WPGraphQL fires graphql_init (after_setup_theme priority 10).' );
+		$this->assertSame( [], $this->get_init_priorities_for_hook( 'plugins_loaded' ), 'WPGraphQLAcf::init() must not run at plugins_loaded, before a theme can load ACF.' );
+	}
+
+	/**
+	 * Regression test for #4518: when ACF is available by the time init() runs (as it is on
+	 * after_setup_theme when ACF is bundled in a theme), the plugin registers its hooks.
+	 */
+	public function test_init_registers_hooks_when_acf_is_available(): void {
+		$plugin = new \WPGraphQLAcf();
+		$plugin->init();
+
+		$this->assertSame( 0, has_action( 'init', [ $plugin, 'acf_internal_post_type_support' ] ) );
+		$this->assertSame( 10, has_action( 'graphql_register_types', [ $plugin, 'init_registry' ] ) );
+		$this->assertFalse( has_action( 'graphql_init', [ $plugin, 'show_graphql_debug_messages' ] ), 'The "cannot load" messages must not be hooked when the plugin can load.' );
+	}
+
 	public function test_fire_wpgraphql_acf_init_fires_action(): void {
 		$plugin  = new \WPGraphQLAcf();
 		$fired   = false;

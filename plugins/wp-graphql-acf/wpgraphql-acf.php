@@ -53,7 +53,9 @@ if ( ! function_exists( 'graphql_acf_init' ) ) {
 	 */
 	function graphql_acf_init() {
 		$wp_graphql_acf = new \WPGraphQLAcf();
-		add_action( 'plugins_loaded', [ $wp_graphql_acf, 'init' ], 50 );
+		// A theme loads before after_setup_theme, so ACF bundled in a theme is detected here.
+		// Priority 5 keeps this ahead of WPGraphQL firing graphql_init (after_setup_theme, 10).
+		add_action( 'after_setup_theme', [ $wp_graphql_acf, 'init' ], 5 );
 	}
 
 	/**
